@@ -28,3 +28,6 @@ require("heloint.my_pretty_csv")
 -- Treesitter
 require("heloint.treesitter")
 require("heloint.treesitter_context")
+
+require("heloint.my_tab_ops")
+
