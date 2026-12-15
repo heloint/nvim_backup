@@ -1,13 +1,11 @@
-local ag = vim.api.nvim_create_augroup("autotag", { clear = true })
+local self_closing = {}
+for _, t in ipairs({
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+}) do
+    self_closing[t] = true
+end
 
-local self_closing = {
-    br = true,
-    img = true,
-    input = true,
-    hr = true,
-    meta = true,
-    link = true
-}
 local html_filetypes = {
     "html",
     "markdown",
@@ -16,91 +14,67 @@ local html_filetypes = {
     "vue",
     "svelte",
     "xml",
-    "htmlangular"
+    "htmlangular",
 }
 
-local autotag_state = {
-	is_opened = false,
-	is_whitespace_hit = false,
-	tag_body = "",
-	line_num = -1,
-}
+-- Called (scheduled) right after a ">" was inserted.
+-- Looks at the text before the cursor to decide whether to insert a closing tag.
+local function close_tag(bufnr)
+    if not vim.api.nvim_buf_is_valid(bufnr) or vim.api.nvim_get_current_buf() ~= bufnr then
+        return
+    end
 
-local function reset_autotag_state()
-	autotag_state.is_opened = false
-	autotag_state.is_whitespace_hit = false
-	autotag_state.tag_body = ""
-	autotag_state.line_num = -1
-end
+    local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+    local line = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
+    local before = line:sub(1, col)
 
-local function detect_and_handle_line_change()
-	-- If we hit new line, then don't autoclose the tag.
-	-- The reason is, because I don't like it.
-	local curr_row = vim.api.nvim_win_get_cursor(0)[1]
-	if autotag_state.line_num == -1 then
-		autotag_state.line_num = curr_row
-	elseif autotag_state.line_num ~= curr_row then
-		reset_autotag_state()
-	end
-end
+    -- Must end with ">" (the one just typed).
+    if before:sub(-1) ~= ">" then
+        return
+    end
+    local inner = before:sub(1, -2)
 
-local function handle_closing_tag_insertion()
-	if self_closing[autotag_state.tag_body] then
-		return
-	end
+    -- "<br/>" / "<Foo />" and arrow functions "=>" don't open a tag.
+    if inner:match("[/=]$") then
+        return
+    end
 
-	-- Do not touch this, if you don't want to go recursive.
-	autotag_state.is_opened = false
+    -- Last "<" on the line, followed by a tag name, with no "<" or ">" after it.
+    local tag = inner:match("<([%a][%w:%.%-_]*)[^<>]*$")
+    if not tag or self_closing[tag:lower()] then
+        return
+    end
 
-	local closing_tag = "</" .. autotag_state.tag_body .. ">"
-	local left_spam = vim.api.nvim_replace_termcodes(string.rep("<Left>", #closing_tag), true, false, true)
+    -- Don't add a closing tag if one already follows the cursor.
+    local after = line:sub(col + 1)
+    if after:match("^</" .. vim.pesc(tag) .. "%s*>") then
+        return
+    end
 
-	vim.api.nvim_feedkeys(closing_tag .. left_spam, "i", false)
-	reset_autotag_state()
+    local closing = "</" .. tag .. ">"
+    vim.api.nvim_buf_set_text(bufnr, row - 1, col, row - 1, col, { closing })
+    vim.api.nvim_win_set_cursor(0, { row, col })
 end
 
 vim.api.nvim_create_autocmd("FileType", {
-	group = ag,
-	pattern = html_filetypes,
-	callback = function()
-		vim.api.nvim_create_autocmd("InsertCharPre", {
-			group = ag,
-            buffer = 0,
-			callback = function()
-				detect_and_handle_line_change()
+    group = vim.api.nvim_create_augroup("autotag", { clear = true }),
+    pattern = html_filetypes,
+    callback = function(args)
+        local bufnr = args.buf
+        -- One group per buffer, so repeated FileType events don't stack autocmds.
+        local group = vim.api.nvim_create_augroup("autotag_buf_" .. bufnr, { clear = true })
 
-				if vim.v.char == "<" then
-					reset_autotag_state()
-					autotag_state.is_opened = true
-					return
-				end
-
-				if vim.v.char == "/" then
-					reset_autotag_state()
-					return
-				end
-
-				if vim.v.char == ">" and autotag_state.is_opened then
-					handle_closing_tag_insertion()
-					return
-				end
-
-                if vim.v.char:match("%s") then
-                    autotag_state.is_whitespace_hit = true
+        vim.api.nvim_create_autocmd("InsertCharPre", {
+            group = group,
+            buffer = bufnr,
+            callback = function()
+                if vim.v.char == ">" then
+                    -- Buffer can't be modified inside InsertCharPre; wait until the char is in.
+                    vim.schedule(function()
+                        close_tag(bufnr)
+                    end)
                 end
-
-				if autotag_state.is_opened and not autotag_state.is_whitespace_hit then
-					autotag_state.tag_body = autotag_state.tag_body .. vim.v.char
-				end
-			end,
-		})
-
-		vim.api.nvim_create_autocmd("InsertLeave", {
-			group = ag,
-            buffer = 0,
-			callback = function()
-				reset_autotag_state()
-			end,
-		})
-	end,
+            end,
+        })
+    end,
 })

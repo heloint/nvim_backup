@@ -87,9 +87,46 @@ if _nvim_remote_pipe and _nvim_remote_pipe ~= "" then
         once = true,
         callback = function()
             local args = vim.fn.argv()
-            if #args == 0 then return end
-
             local pipe = _nvim_remote_pipe
+
+            -- `nvim -q <errorfile>`: no file args, the quickfix list is already loaded.
+            -- Dump it to a temp JSON file and have the parent load it in a new tab.
+            local has_qf_flag = false
+            for _, a in ipairs(vim.v.argv) do
+                if a == "-q" then has_qf_flag = true; break end
+            end
+
+            if #args == 0 and has_qf_flag then
+                local items = {}
+                for _, it in ipairs(vim.fn.getqflist()) do
+                    local fname = it.bufnr > 0 and vim.api.nvim_buf_get_name(it.bufnr) or ""
+                    table.insert(items, {
+                        filename = fname,
+                        lnum = it.lnum,
+                        col = it.col,
+                        text = it.text,
+                    })
+                end
+                if #items == 0 then return end
+
+                local tmp = vim.fn.tempname() .. ".json"
+                local f = io.open(tmp, "w")
+                f:write(vim.json.encode(items))
+                f:close()
+
+                local lua_code =
+                    'local f=io.open([[' .. tmp .. ']]) ' ..
+                    'local items=vim.json.decode(f:read("*a")) f:close() os.remove([[' .. tmp .. ']]) ' ..
+                    'vim.cmd("tabnew") ' ..
+                    'vim.fn.setqflist({}, " ", {title="nvim -q", items=items}) ' ..
+                    'vim.cmd("cfirst") vim.cmd("copen")'
+                vim.fn.system({"nvim", "--server", pipe, "--remote-send",
+                    "<C-\\><C-n>:lua " .. lua_code .. "<CR>"})
+                vim.cmd("qa!")
+                return
+            end
+
+            if #args == 0 then return end
 
             -- git difftool -x "nvim -d" invokes nvim with -d plus two file args.
             -- Detect this by checking vim.v.argv for the -d flag.

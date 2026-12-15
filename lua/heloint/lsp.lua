@@ -41,6 +41,12 @@ local lsp_setups = {
         lsp_cli_install_cmd = "echo install_manually",
         file_type_patterns = { "pug" }
     },
+    {
+        lsp_config_name = "jinja_lsp",
+        lsp_cli_executable = "jinja-lsp",
+        lsp_cli_install_cmd = "echo install_manually",
+        file_type_patterns = { "jinja" }
+    },
 }
 
 
@@ -83,3 +89,11 @@ vim.lsp.config("pyright", {
         }
     }
 })
+
+vim.filetype.add {
+  extension = {
+    jinja = 'jinja',
+    jinja2 = 'jinja',
+    j2 = 'jinja',
+  },
+}
