@@ -1,21 +1,21 @@
 -- Base
-require("heloint.my_plugins")
-require("heloint.set")
+require("heloint.plugins")
+require("heloint.defaults")
 require("heloint.keymaps")
 
 -- My junks
-require("heloint.my_cmp")
-require("heloint.my_theme")
-require("heloint.my_grep")
-require("heloint.my_quickfixlist")
-require("heloint.my_terminal")
-require("heloint.my_trailing_whitespaces")
-require("heloint.my_wildignore")
-require("heloint.my_blueprints")
-require("heloint.my_file_ops")
-require("heloint.my_git")
-require("heloint.my_autotag")
-require("heloint.my_tab_ops")
+require("heloint.autocomplete")
+require("heloint.theme")
+require("heloint.grep")
+require("heloint.quickfixlist")
+require("heloint.terminal")
+require("heloint.trailing_whitespaces")
+require("heloint.wildignore")
+require("heloint.blueprints")
+require("heloint.file_ops")
+require("heloint.git")
+require("heloint.autotag")
+require("heloint.tab_ops")
 
 -- FORMATTING
 require("heloint.conform")
@@ -24,7 +24,7 @@ require("heloint.conform")
 require("heloint.lsp")
 
 -- Extras
-require("heloint.my_pretty_csv")
+require("heloint.pretty_csv")
 
 -- Treesitter
 require("heloint.treesitter")
