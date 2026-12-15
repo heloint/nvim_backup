@@ -1,3 +1,6 @@
+-- Ensure external dependecy tools installs
+require("setup_config")
+
 -- Base
 require("plugins")
 require("defaults")
