@@ -1,3 +1,8 @@
+if vim.fn.executable("rg") == 1 then
+    vim.o.grepprg = "rg --vimgrep -uu"   -- or "rg --vimgrep --smart-case"
+    vim.o.grepformat = "%f:%l:%c:%m"
+end
+
 local does_uses_ripgrep = vim.o.grepprg:find("^rg ") ~= nil
 local does_unrestricted = vim.o.grepprg:match("%-u+ ") ~= nil
 
