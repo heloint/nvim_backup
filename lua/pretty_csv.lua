@@ -14,6 +14,7 @@
 -- mode. `:w` converts the table back to CSV (with proper quoting) and stores
 -- it in the source buffer (and writes the source file if it has a name).
 -- Newlines inside cells are shown as "⏎".
+-- <CR> (or double-click) edits the cell under the cursor in a rounded popup.
 
 local M = {}
 
@@ -30,20 +31,22 @@ vim.api.nvim_set_hl(0, "PrettyCsvHeader", { bold = true, underline = true, defau
 vim.api.nvim_set_hl(0, "PrettyCsvDelim", { link = "Comment", default = true })
 -- Current-column background: a slightly lighter (or darker, on light themes)
 -- shade of Normal. Override with :hi PrettyCsvCurCol guibg=...
-local function define_curcol()
+--- Normal's background shifted by `amount` (0..1): lighter on dark themes, darker on light ones.
+local function shade(amount)
 	local normal = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
-	local bg
-	if normal.bg then
-		local r, g, b = math.floor(normal.bg / 65536) % 256, math.floor(normal.bg / 256) % 256, normal.bg % 256
-		local dark = (0.299 * r + 0.587 * g + 0.114 * b) < 128
-		local function mix(c)
-			return dark and math.floor(c + (255 - c) * 0.09) or math.floor(c * 0.94)
-		end
-		bg = mix(r) * 65536 + mix(g) * 256 + mix(b)
-	else
-		bg = vim.o.background == "light" and 0xe8e8ee or 0x2a2d34
+	if not normal.bg then
+		return vim.o.background == "light" and 0xe8e8ee or 0x2a2d34
 	end
-	vim.api.nvim_set_hl(0, "PrettyCsvCurCol", { bg = bg, default = true })
+	local r, g, b = math.floor(normal.bg / 65536) % 256, math.floor(normal.bg / 256) % 256, normal.bg % 256
+	local dark = (0.299 * r + 0.587 * g + 0.114 * b) < 128
+	local function mix(c)
+		return dark and math.floor(c + (255 - c) * amount) or math.floor(c * (1 - amount * 0.65))
+	end
+	return mix(r) * 65536 + mix(g) * 256 + mix(b)
+end
+
+local function define_curcol()
+	vim.api.nvim_set_hl(0, "PrettyCsvCurCol", { bg = shade(0.09), default = true })
 end
 define_curcol()
 vim.api.nvim_create_autocmd("ColorScheme", { callback = define_curcol })
@@ -685,6 +688,164 @@ function M.enable(args, src)
 			write_back(view, src, sep)
 		end,
 	})
+
+	-- Edit the cell under the cursor in a rounded popup (<CR> or double-click).
+	-- <CR> saves, <C-j> adds a newline, <Esc>/q (normal mode) cancels.
+	local open_popup -- window id of the cell popup while it is open
+	local function edit_cell()
+		if open_popup and vim.api.nvim_win_is_valid(open_popup) then
+			-- already open: just jump back into it
+			vim.api.nvim_set_current_win(open_popup)
+			vim.cmd("startinsert!")
+			return
+		end
+		local cc = cursor_cell(view)
+		if not cc then
+			return
+		end
+		local line = vim.api.nvim_buf_get_lines(view, cc.row - 1, cc.row, false)[1] or ""
+		local s0, e0 = cell_range(line, cc.col)
+		if not s0 then
+			vim.notify("PrettyCsv: no cell under the cursor", vim.log.levels.WARN)
+			return
+		end
+		local text = vim.trim(line:sub(s0, e0)):gsub(NL, "\n")
+		local head = vim.api.nvim_buf_get_lines(view, 0, 1, false)[1] or ""
+		local hs, he = cell_range(head, cc.col)
+		local title = hs and vim.trim(head:sub(hs, he)) or ("column " .. cc.col)
+		if cc.row == 1 then
+			title = "header · " .. title
+		end
+
+		local pop = vim.api.nvim_create_buf(false, true)
+		local lines = vim.split(text, "\n", { plain = true })
+		vim.api.nvim_buf_set_lines(pop, 0, -1, false, lines)
+		vim.bo[pop].bufhidden = "wipe"
+		vim.bo[pop].swapfile = false
+
+		-- Centered, roomy popup with its own background and a border/title in the
+		-- column's color.
+		local pad = 2 -- left padding cells (statuscolumn)
+		local width = 0
+		for _, l in ipairs(lines) do
+			width = math.max(width, vim.fn.strdisplaywidth(l))
+		end
+		width = math.min(math.max(width + pad + 6, 56), math.max(30, vim.o.columns - 12), 110)
+		local text_w = width - pad
+		local height = 0
+		for _, l in ipairs(lines) do
+			height = height + math.max(1, math.ceil(vim.fn.strdisplaywidth(l) / text_w))
+		end
+		height = math.min(math.max(height, 1), 14)
+
+		local col_hl = vim.api.nvim_get_hl(0, { name = "PrettyCsvCol" .. ((cc.col - 1) % #PALETTE + 1), link = false })
+		local normal = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
+		local comment = vim.api.nvim_get_hl(0, { name = "Comment", link = false })
+		local bg = shade(0.14)
+		vim.api.nvim_set_hl(0, "PrettyCsvPopup", { bg = bg, fg = normal.fg })
+		vim.api.nvim_set_hl(0, "PrettyCsvPopupBorder", { bg = bg, fg = col_hl.fg })
+		vim.api.nvim_set_hl(0, "PrettyCsvPopupTitle", { bg = bg, fg = col_hl.fg, bold = true })
+		vim.api.nvim_set_hl(0, "PrettyCsvPopupFooter", { bg = bg, fg = comment.fg, italic = true })
+
+		local origin = vim.api.nvim_get_current_win()
+		local pwin = vim.api.nvim_open_win(pop, true, {
+			relative = "editor",
+			row = math.max(1, math.floor((vim.o.lines - height - 2) / 2) - 1),
+			col = math.max(0, math.floor((vim.o.columns - width - 2) / 2)),
+			width = width,
+			height = height,
+			style = "minimal",
+			border = "rounded",
+			title = " ✎ " .. title:sub(1, width - 10) .. " ",
+			title_pos = "left",
+			footer = " ⏎ save   ^J newline   Esc cancel ",
+			footer_pos = "right",
+		})
+		vim.wo[pwin].wrap = true
+		vim.wo[pwin].linebreak = true
+		vim.wo[pwin].statuscolumn = string.rep(" ", pad)
+		vim.wo[pwin].cursorline = false
+		vim.wo[pwin].winhighlight = table.concat({
+			"NormalFloat:PrettyCsvPopup",
+			"FloatBorder:PrettyCsvPopupBorder",
+			"FloatTitle:PrettyCsvPopupTitle",
+			"FloatFooter:PrettyCsvPopupFooter",
+		}, ",")
+		vim.cmd("startinsert!")
+
+		-- While the popup is open, <Esc><Esc> in the table (focus outside the
+		-- popup, e.g. after a mouse click) cancels it too.
+		local back_keys = { "<C-w>h", "<C-w>j", "<C-w>k", "<C-w>l", "<C-w>w", "<C-w>W", "<C-w>p", "<C-w><C-w>", "<C-w>t", "<C-w>b" }
+		local function drop_outside_map()
+			open_popup = nil
+			pcall(vim.keymap.del, "n", "<Esc><Esc>", { buffer = view })
+			for _, k in ipairs(back_keys) do
+				pcall(vim.keymap.del, "n", k, { buffer = view })
+			end
+		end
+		local function close()
+			drop_outside_map()
+			if vim.api.nvim_win_is_valid(pwin) then
+				vim.api.nvim_win_close(pwin, true)
+			end
+			vim.cmd("stopinsert")
+			if vim.api.nvim_win_is_valid(origin) then
+				vim.api.nvim_set_current_win(origin)
+			end
+		end
+		local function save()
+			local new = table.concat(vim.api.nvim_buf_get_lines(pop, 0, -1, false), "\n")
+			new = new:gsub("\r?\n", NL)
+			if new:find(DELIM, 1, true) then
+				new = new:gsub(DELIM, "¦")
+				vim.notify('PrettyCsv: "│" is the column marker; replaced with "¦"', vim.log.levels.WARN)
+			end
+			close()
+			if not vim.api.nvim_buf_is_valid(view) then
+				return
+			end
+			local cur = vim.api.nvim_buf_get_lines(view, cc.row - 1, cc.row, false)[1] or ""
+			local a0, b0 = cell_range(cur, cc.col)
+			if a0 then
+				vim.api.nvim_buf_set_text(view, cc.row - 1, a0 - 1, cc.row - 1, b0, { " " .. new .. " " })
+				realign(view)
+			end
+		end
+		open_popup = pwin
+		vim.keymap.set("n", "<Esc><Esc>", close, { buffer = view, desc = "Cancel cell popup" })
+		-- Window-jump keys (and <CR>) in the table go straight back into the popup.
+		for _, k in ipairs(back_keys) do
+			vim.keymap.set("n", k, function()
+				if vim.api.nvim_win_is_valid(pwin) then
+					vim.api.nvim_set_current_win(pwin)
+					vim.cmd("startinsert!")
+				end
+			end, { buffer = view, desc = "Back to cell popup" })
+		end
+		vim.api.nvim_create_autocmd("WinClosed", {
+			pattern = tostring(pwin),
+			once = true,
+			callback = drop_outside_map,
+		})
+		-- Clicking outside leaves the popup in insert mode; drop back to normal mode
+		-- so the <Esc><Esc> mapping above applies.
+		vim.api.nvim_create_autocmd("WinLeave", {
+			buffer = pop,
+			callback = function()
+				vim.cmd("stopinsert")
+			end,
+		})
+		local o = { buffer = pop, nowait = true }
+		vim.keymap.set({ "i", "n" }, "<CR>", save, o)
+		vim.keymap.set("n", "<Esc>", close, o)
+		vim.keymap.set("n", "q", close, o)
+		vim.keymap.set({ "i", "n" }, "<C-c>", close, o)
+	end
+	-- <CR> in insert mode adds a line break INSIDE the cell (shown as "⏎") instead
+	-- of splitting the table row. Use normal-mode o/O to add rows.
+	vim.keymap.set("i", "<CR>", NL, { buffer = view, desc = "Line break inside the cell" })
+	vim.keymap.set("n", "<CR>", edit_cell, { buffer = view, desc = "Edit cell in popup" })
+	vim.keymap.set("n", "<2-LeftMouse>", edit_cell, { buffer = view, desc = "Edit cell in popup" })
 
 	-- Handy motions: <Tab>/<S-Tab> jump to next/previous cell
 	local function jump(dir)
