@@ -1,9 +1,12 @@
 -- PrettyCsv: aligned, editable view of a CSV/TSV buffer. Pure Neovim + Lua.
 --
---   :PrettyCsv [separator]
+--   :PrettyCsv [separator] [nocolor]
 --
 -- separator: a single character, or one of: comma, semicolon, tab, pipe, space.
--- With no argument the separator is auto-detected from the first lines.
+-- With no separator the separator is auto-detected from the first lines.
+-- nocolor:   disable the per-column colors (also: nocolour, no-color, plain).
+-- Columns are colored by default; override the PrettyCsvCol1..PrettyCsvCol6
+-- highlight groups to change the palette.
 --
 -- The view is a separate `acwrite` buffer where cells are aligned and delimited
 -- by "│". Edit freely (add/remove rows, type in cells, add "│" for new columns);
@@ -23,6 +26,10 @@ local NAMES = { comma = ",", semicolon = ";", tab = "\t", pipe = "|", space = " 
 
 vim.api.nvim_set_hl(0, "PrettyCsvHeader", { bold = true, underline = true, default = true })
 vim.api.nvim_set_hl(0, "PrettyCsvDelim", { link = "Comment", default = true })
+local PALETTE = { "Identifier", "String", "Function", "Constant", "Type", "Special" }
+for i, group in ipairs(PALETTE) do
+	vim.api.nvim_set_hl(0, "PrettyCsvCol" .. i, { link = group, default = true })
+end
 
 ---------------------------------------------------------------------------
 -- CSV parsing / serialising
@@ -199,9 +206,19 @@ local function highlight(buf)
 		if ln == 1 then
 			vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, { end_col = #line, hl_group = "PrettyCsvHeader", priority = 90 })
 		end
-		local pos = 1
+		local pos, col = 1, 1
 		while true do
 			local s, e = line:find(DELIM, pos, true)
+			if st and st.color then
+				local cell_end = s and s - 1 or #line
+				if cell_end >= pos then
+					vim.api.nvim_buf_set_extmark(buf, ns, ln - 1, pos - 1, {
+						end_col = cell_end,
+						hl_group = "PrettyCsvCol" .. ((col - 1) % #PALETTE + 1),
+						priority = 80,
+					})
+				end
+			end
 			if not s then
 				break
 			end
@@ -210,7 +227,7 @@ local function highlight(buf)
 				hl_group = "PrettyCsvDelim",
 				priority = 100,
 			})
-			pos = e + 1
+			pos, col = e + 1, col + 1
 		end
 		for _, rg in ipairs(st and st.clips and st.clips[ln] or {}) do
 			vim.api.nvim_buf_set_extmark(buf, ns, ln - 1, rg[1], {
@@ -371,7 +388,17 @@ local function update_winbar(win)
 	end
 end
 
-function M.enable(sep_arg, src)
+function M.enable(args, src)
+	-- args: "[separator] [nocolor]" (string) — either part optional, any order
+	local sep_arg, color = nil, true
+	for tok in (args or ""):gmatch("%S+") do
+		local t = tok:lower()
+		if t == "nocolor" or t == "nocolour" or t == "no-color" or t == "plain" then
+			color = false
+		else
+			sep_arg = tok
+		end
+	end
 	src = src or vim.api.nvim_get_current_buf()
 	local text = table.concat(vim.api.nvim_buf_get_lines(src, 0, -1, false), "\n")
 
@@ -407,7 +434,7 @@ function M.enable(sep_arg, src)
 	vim.cmd("tabnew")
 	local view = vim.api.nvim_get_current_buf()
 	local init_lines, init_widths, init_clips = render(rows)
-	states[view] = { userw = {}, widths = init_widths, clips = init_clips }
+	states[view] = { userw = {}, widths = init_widths, clips = init_clips, color = color }
 	vim.api.nvim_buf_set_lines(view, 0, -1, false, init_lines)
 	pcall(vim.api.nvim_buf_set_name, view, "pretty-csv://" .. (name ~= "" and vim.fn.fnamemodify(name, ":t") or ("buffer" .. src)))
 
@@ -594,9 +621,9 @@ end
 vim.api.nvim_create_user_command("PrettyCsv", function(opts)
 	M.enable(opts.args)
 end, {
-	nargs = "?",
+	nargs = "*",
 	complete = function()
-		return { "comma", "semicolon", "tab", "pipe", "space" }
+		return { "comma", "semicolon", "tab", "pipe", "space", "nocolor" }
 	end,
 	desc = "Open an aligned, editable view of the current CSV (optional separator)",
 })
