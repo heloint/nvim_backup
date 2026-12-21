@@ -28,6 +28,25 @@ local NAMES = { comma = ",", semicolon = ";", tab = "\t", pipe = "|", space = " 
 
 vim.api.nvim_set_hl(0, "PrettyCsvHeader", { bold = true, underline = true, default = true })
 vim.api.nvim_set_hl(0, "PrettyCsvDelim", { link = "Comment", default = true })
+-- Current-column background: a slightly lighter (or darker, on light themes)
+-- shade of Normal. Override with :hi PrettyCsvCurCol guibg=...
+local function define_curcol()
+	local normal = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
+	local bg
+	if normal.bg then
+		local r, g, b = math.floor(normal.bg / 65536) % 256, math.floor(normal.bg / 256) % 256, normal.bg % 256
+		local dark = (0.299 * r + 0.587 * g + 0.114 * b) < 128
+		local function mix(c)
+			return dark and math.floor(c + (255 - c) * 0.09) or math.floor(c * 0.94)
+		end
+		bg = mix(r) * 65536 + mix(g) * 256 + mix(b)
+	else
+		bg = vim.o.background == "light" and 0xe8e8ee or 0x2a2d34
+	end
+	vim.api.nvim_set_hl(0, "PrettyCsvCurCol", { bg = bg, default = true })
+end
+define_curcol()
+vim.api.nvim_create_autocmd("ColorScheme", { callback = define_curcol })
 local PALETTE = { "Identifier", "String", "Function", "Constant", "Type", "Special" }
 for i, group in ipairs(PALETTE) do
 	vim.api.nvim_set_hl(0, "PrettyCsvCol" .. i, { link = group, default = true })
@@ -265,8 +284,22 @@ M_apply_conceal = function(buf)
 		end
 	end
 
+	local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+	local acol = st.active and st.active.col
+	if acol then
+		for row, line in ipairs(lines) do
+			local s0, e0 = cell_range(line, acol)
+			if s0 and e0 >= s0 then
+				vim.api.nvim_buf_set_extmark(buf, ns_conceal, row - 1, s0 - 1, {
+					end_col = e0,
+					hl_group = "PrettyCsvCurCol",
+					priority = 70,
+				})
+			end
+		end
+	end
+
 	if col then
-		local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 		local inner, target = {}, 1
 		for row, line in ipairs(lines) do
 			local s0, e0 = cell_range(line, col)
@@ -283,7 +316,7 @@ M_apply_conceal = function(buf)
 		for row, info in pairs(inner) do
 			if info.w < target then
 				vim.api.nvim_buf_set_extmark(buf, ns_conceal, row - 1, info.trail, {
-					virt_text = { { string.rep(" ", target - info.w) } },
+					virt_text = { { string.rep(" ", target - info.w), "PrettyCsvCurCol" } },
 					virt_text_pos = "inline",
 				})
 			end
@@ -446,12 +479,16 @@ end
 
 -- Header highlight groups: the column color (or delimiter color) + bold underline.
 local head_cache = {}
-local function head_hl(name, base)
+local function head_hl(name, base, current)
 	local attrs = vim.api.nvim_get_hl(0, { name = base, link = false })
-	local key = (attrs.fg or "none") .. ":" .. tostring(attrs.ctermfg)
+	local bg = current and vim.api.nvim_get_hl(0, { name = "PrettyCsvCurCol", link = false }).bg or nil
+	if current then
+		name = name .. "Cur"
+	end
+	local key = (attrs.fg or "none") .. ":" .. tostring(attrs.ctermfg) .. ":" .. tostring(bg)
 	if head_cache[name] ~= key then
 		head_cache[name] = key
-		vim.api.nvim_set_hl(0, name, { fg = attrs.fg, ctermfg = attrs.ctermfg, bold = true, underline = true })
+		vim.api.nvim_set_hl(0, name, { fg = attrs.fg, bg = bg, ctermfg = attrs.ctermfg, bold = true, underline = true })
 	end
 	return name
 end
@@ -491,9 +528,10 @@ function M.winbar(win)
 				end
 			end
 		end
-		local hl = "PrettyCsvHeader"
+		local current = st.active and st.active.col == c
+		local hl = current and head_hl("PrettyCsvHeader", "PrettyCsvHeader", true) or "PrettyCsvHeader"
 		if st.color then
-			hl = head_hl("PrettyCsvHead" .. ((c - 1) % #PALETTE + 1), "PrettyCsvCol" .. ((c - 1) % #PALETTE + 1))
+			hl = head_hl("PrettyCsvHead" .. ((c - 1) % #PALETTE + 1), "PrettyCsvCol" .. ((c - 1) % #PALETTE + 1), current)
 		end
 		pieces[#pieces + 1] = { text, hl }
 		if c < ncells then
