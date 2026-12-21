@@ -20,6 +20,8 @@ local M = {}
 local DELIM = "│"
 local NL = "⏎"
 local ns = vim.api.nvim_create_namespace("pretty_csv")
+local ns_conceal = vim.api.nvim_create_namespace("pretty_csv_conceal")
+local M_apply_conceal
 local states = {} -- per view buffer: { userw = {col -> dragged width}, widths = {col -> width}, drag = {...} }
 
 local NAMES = { comma = ",", semicolon = ";", tab = "\t", pipe = "|", space = " ", ["\\t"] = "\t" }
@@ -160,7 +162,7 @@ local function render(rows, userw)
 				local cw = vim.fn.strdisplaywidth(cell)
 				if cw > widths[c] then
 					local keep = fit_prefix(cell, widths[c] - 1)
-					rc[#rc + 1] = { pos + 1 + keep, pos + 1 + #cell }
+					rc[#rc + 1] = { pos + 1 + keep, pos + 1 + #cell, c }
 					part = " " .. cell .. " "
 				else
 					part = " " .. cell .. string.rep(" ", widths[c] - cw) .. " "
@@ -198,6 +200,112 @@ local function parse_view(lines)
 	return rows
 end
 
+-- Clipped cells are concealed ("…") except in the column the cursor is in:
+-- that column is shown at its full width on every row (inline virtual padding
+-- keeps the separators aligned). Buffer text is never changed by any of this.
+local function cursor_cell(buf)
+	local win = vim.fn.bufwinid(buf)
+	if win == -1 then
+		return nil
+	end
+	local row, bcol = unpack(vim.api.nvim_win_get_cursor(win))
+	local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ""
+	local _, d = line:sub(1, bcol):gsub(DELIM, "")
+	return { row = row, col = d + 1 }
+end
+
+--- 1-based byte range [s, e] of cell `col` in `line` (e excludes the delimiter).
+local function cell_range(line, col)
+	local pos = 1
+	for _ = 2, col do
+		local _, e = line:find(DELIM, pos, true)
+		if not e then
+			return nil
+		end
+		pos = e + 1
+	end
+	local nxt = line:find(DELIM, pos, true)
+	return pos, (nxt or #line + 1) - 1
+end
+
+local function column_has_clip(st, col)
+	for _, list in pairs(st.clips or {}) do
+		for _, rg in ipairs(list) do
+			if rg[3] == col then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+--- Recompute all conceal marks + padding for the active column.
+M_apply_conceal = function(buf)
+	local st = states[buf]
+	vim.api.nvim_buf_clear_namespace(buf, ns_conceal, 0, -1)
+	if not st then
+		return
+	end
+	st.active = cursor_cell(buf)
+	st.exp = nil
+	local col = st.active and st.active.col
+	if col and not column_has_clip(st, col) then
+		col = nil
+	end
+
+	for row, list in pairs(st.clips or {}) do
+		for _, rg in ipairs(list) do
+			if rg[3] ~= col then
+				vim.api.nvim_buf_set_extmark(buf, ns_conceal, row - 1, rg[1], {
+					end_col = rg[2],
+					conceal = "…",
+					priority = 110,
+				})
+			end
+		end
+	end
+
+	if col then
+		local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+		local inner, target = {}, 1
+		for row, line in ipairs(lines) do
+			local s0, e0 = cell_range(line, col)
+			if s0 then
+				local clipped = false
+				for _, rg in ipairs(st.clips[row] or {}) do
+					clipped = clipped or rg[3] == col
+				end
+				local w = clipped and math.max(0, vim.fn.strdisplaywidth(line:sub(s0, e0)) - 2) or st.widths[col]
+				inner[row] = { w = w, trail = e0 - 1 } -- 0-based byte of the trailing space
+				target = math.max(target, w)
+			end
+		end
+		for row, info in pairs(inner) do
+			if info.w < target then
+				vim.api.nvim_buf_set_extmark(buf, ns_conceal, row - 1, info.trail, {
+					virt_text = { { string.rep(" ", target - info.w) } },
+					virt_text_pos = "inline",
+				})
+			end
+		end
+		st.exp = { col = col, w = target }
+	end
+end
+
+--- Cheap update on cursor moves: only redo the work when the column changes.
+local function update_active(buf)
+	local st = states[buf]
+	if not st then
+		return
+	end
+	local new = cursor_cell(buf)
+	if new and st.active and new.col == st.active.col then
+		st.active = new
+		return
+	end
+	M_apply_conceal(buf)
+end
+
 local function highlight(buf)
 	vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
 	local st = states[buf]
@@ -229,14 +337,11 @@ local function highlight(buf)
 			})
 			pos, col = e + 1, col + 1
 		end
-		for _, rg in ipairs(st and st.clips and st.clips[ln] or {}) do
-			vim.api.nvim_buf_set_extmark(buf, ns, ln - 1, rg[1], {
-				end_col = rg[2],
-				conceal = "…",
-				priority = 110,
-			})
-		end
 	end
+	M_apply_conceal(buf)
+	vim.schedule(function()
+		pcall(vim.cmd, "redrawstatus")
+	end)
 end
 
 --- Re-align the view buffer in place, keeping the cursor on the same cell.
@@ -339,6 +444,18 @@ local function winbar_expr(win)
 	return ("%%{%%v:lua.require'pretty_csv'.winbar(%d)%%}"):format(win)
 end
 
+-- Header highlight groups: the column color (or delimiter color) + bold underline.
+local head_cache = {}
+local function head_hl(name, base)
+	local attrs = vim.api.nvim_get_hl(0, { name = base, link = false })
+	local key = (attrs.fg or "none") .. ":" .. tostring(attrs.ctermfg)
+	if head_cache[name] ~= key then
+		head_cache[name] = key
+		vim.api.nvim_set_hl(0, name, { fg = attrs.fg, ctermfg = attrs.ctermfg, bold = true, underline = true })
+	end
+	return name
+end
+
 function M.winbar(win)
 	if not win or not vim.api.nvim_win_is_valid(win) then
 		return ""
@@ -349,33 +466,73 @@ function M.winbar(win)
 		return ""
 	end
 	local line = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
-	-- apply the same conceal ranges as the buffer
-	local out, last = {}, 0
-	for _, rg in ipairs(st.clips and st.clips[1] or {}) do
-		out[#out + 1] = line:sub(last + 1, rg[1])
-		out[#out + 1] = "…"
-		last = rg[2]
-	end
-	out[#out + 1] = line:sub(last + 1)
-	line = table.concat(out)
+	local exp = st.exp
 
-	local ok, view = pcall(vim.api.nvim_win_call, win, vim.fn.winsaveview)
-	local leftcol = ok and view.leftcol or 0
-	local skipped, kept = 0, {}
-	for ch in line:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
-		if skipped >= leftcol then
-			kept[#kept + 1] = ch
+	-- Build {text, highlight} pieces, one per cell / delimiter, mirroring the
+	-- buffer's conceal + expansion.
+	local pieces = {}
+	local delim_hl = st.color and head_hl("PrettyCsvHeadDelim", "PrettyCsvDelim") or "PrettyCsvHeader"
+	local ncells = select(2, line:gsub(DELIM, "")) + 1
+	for c = 1, ncells do
+		local s0, e0 = cell_range(line, c)
+		if not s0 then
+			break
+		end
+		local text = line:sub(s0, e0)
+		if exp and exp.col == c then
+			local inner = math.max(0, vim.fn.strdisplaywidth(text) - 2)
+			if inner < exp.w and #text > 0 then
+				text = text:sub(1, -2) .. string.rep(" ", exp.w - inner) .. " "
+			end
 		else
-			local w = vim.fn.strdisplaywidth(ch)
-			skipped = skipped + w
-			if skipped > leftcol then
-				kept[#kept + 1] = string.rep(" ", skipped - leftcol)
+			for _, rg in ipairs(st.clips and st.clips[1] or {}) do
+				if rg[3] == c then
+					text = text:sub(1, rg[1] - (s0 - 1)) .. "…" .. text:sub(rg[2] - (s0 - 1) + 1)
+				end
 			end
 		end
+		local hl = "PrettyCsvHeader"
+		if st.color then
+			hl = head_hl("PrettyCsvHead" .. ((c - 1) % #PALETTE + 1), "PrettyCsvCol" .. ((c - 1) % #PALETTE + 1))
+		end
+		pieces[#pieces + 1] = { text, hl }
+		if c < ncells then
+			pieces[#pieces + 1] = { DELIM, delim_hl }
+		end
 	end
+
+	-- horizontal scroll + number/sign column offset
+	local ok, view = pcall(vim.api.nvim_win_call, win, vim.fn.winsaveview)
+	local leftcol = ok and view.leftcol or 0
 	local textoff = vim.fn.getwininfo(win)[1].textoff
-	local text = string.rep(" ", textoff) .. table.concat(kept)
-	return "%#PrettyCsvHeader#" .. text:gsub("%%", "%%%%")
+	local out = { "%#PrettyCsvHeader#" .. string.rep(" ", textoff) }
+	local skipped, used = 0, 0
+	-- The bar must never be wider than the window: Neovim would otherwise cut it
+	-- from the LEFT (showing "<"), which shifts the whole header.
+	local avail = vim.api.nvim_win_get_width(win) - textoff
+	for _, piece in ipairs(pieces) do
+		local kept = {}
+		for ch in piece[1]:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+			if skipped >= leftcol then
+				local cw = vim.fn.strdisplaywidth(ch)
+				if used + cw <= avail then
+					kept[#kept + 1] = ch
+					used = used + cw
+				end
+			else
+				skipped = skipped + vim.fn.strdisplaywidth(ch)
+				if skipped > leftcol then
+					local pad = math.min(skipped - leftcol, avail - used)
+					kept[#kept + 1] = string.rep(" ", pad)
+					used = used + pad
+				end
+			end
+		end
+		if #kept > 0 then
+			out[#out + 1] = "%#" .. piece[2] .. "#" .. (table.concat(kept):gsub("%%", "%%%%"))
+		end
+	end
+	return table.concat(out)
 end
 
 local function update_winbar(win)
@@ -434,7 +591,7 @@ function M.enable(args, src)
 	vim.cmd("tabnew")
 	local view = vim.api.nvim_get_current_buf()
 	local init_lines, init_widths, init_clips = render(rows)
-	states[view] = { userw = {}, widths = init_widths, clips = init_clips, color = color }
+	states[view] = { userw = {}, widths = init_widths, clips = init_clips, color = color, }
 	vim.api.nvim_buf_set_lines(view, 0, -1, false, init_lines)
 	pcall(vim.api.nvim_buf_set_name, view, "pretty-csv://" .. (name ~= "" and vim.fn.fnamemodify(name, ":t") or ("buffer" .. src)))
 
@@ -447,7 +604,7 @@ function M.enable(args, src)
 	local win = vim.api.nvim_get_current_win()
 	vim.wo[win].wrap = false
 	vim.wo[win].conceallevel = 2
-	vim.wo[win].concealcursor = "" -- the cursor row shows full, unclipped text
+	vim.wo[win].concealcursor = "nvic" -- the cursor column is expanded by hand (see update_active)
 	vim.wo[win].cursorline = true
 	vim.wo[win].scrolloff = 3
 	vim.wo[win].sidescrolloff = 8
@@ -469,6 +626,13 @@ function M.enable(args, src)
 			for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
 				update_winbar(w)
 			end
+		end,
+	})
+	vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
+		group = group,
+		buffer = view,
+		callback = function()
+			update_active(view)
 		end,
 	})
 	vim.api.nvim_create_autocmd("BufWriteCmd", {
@@ -538,39 +702,27 @@ function M.enable(args, src)
 			return nil
 		end
 		local st = states[view]
-		if mp.line ~= vim.api.nvim_win_get_cursor(win)[1] and st and st.widths then
-			-- Concealed rows: mouse byte columns are unreliable there, so hit-test
-			-- against the laid-out screen columns instead. Cell c spans W+2 cells
-			-- (padding included), followed by one "│" cell.
-			local ok, v = pcall(vim.api.nvim_win_call, win, vim.fn.winsaveview)
-			local x = mp.wincol - 1 - vim.fn.getwininfo(win)[1].textoff + (ok and v.leftcol or 0)
-			local edge = 0
-			for c = 1, #st.widths - 1 do
-				edge = edge + st.widths[c] + 2 -- 0-based cell of the "│"
-				if x >= edge - 1 and x <= edge + 1 then
-					return c, mp
-				end
-				edge = edge + 1
-			end
+		if not (st and st.widths) then
 			return nil
 		end
-		local line = vim.api.nvim_buf_get_lines(view, mp.line - 1, mp.line, false)[1] or ""
-		if mp.column > #line then
-			return nil
-		end
-		local idx, pos = 0, 1
-		while true do
-			local s, e = line:find(DELIM, pos, true)
-			if not s then
-				return nil
+		-- Mouse byte columns are unreliable on concealed lines, so hit-test
+		-- against the laid-out screen columns. Cell c spans W+2 cells (padding
+		-- included) followed by one "│" cell; the expanded cursor cell is wider.
+		local ok, v = pcall(vim.api.nvim_win_call, win, vim.fn.winsaveview)
+		local x = mp.wincol - 1 - vim.fn.getwininfo(win)[1].textoff + (ok and v.leftcol or 0)
+		local edge = 0
+		for c = 1, #st.widths - 1 do
+			local w = st.widths[c]
+			if st.exp and st.exp.col == c then
+				w = st.exp.w
 			end
-			idx = idx + 1
-			-- grab zone: the "│" plus the padding space on each side
-			if mp.column >= s - 1 and mp.column <= e + 1 then
-				return idx, mp
+			edge = edge + w + 2 -- 0-based screen cell of the "│"
+			if x >= edge - 1 and x <= edge + 1 then
+				return c, mp
 			end
-			pos = e + 1
+			edge = edge + 1
 		end
+		return nil
 	end
 	vim.keymap.set("n", "<LeftMouse>", function()
 		local idx, mp = mouse_on_delim()
